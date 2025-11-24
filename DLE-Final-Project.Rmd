@@ -1,0 +1,146 @@
+---
+title: "ECON970 Final Project"
+output: html_document
+date: "2025-11-18"
+---
+
+```{r}
+library(dplyr)
+library(readr)
+library(stringr)
+library(data.table)   # for rbindlist(), much safer for ACS
+
+main_path <- "/Users/AnnaFeng_1/Downloads/ACS"
+
+# list all zip files
+zip_files <- list.files(main_path, pattern = "\\.zip$", full.names = TRUE, recursive = TRUE)
+
+# remove housing files
+zip_files <- zip_files[!grepl("csv_htx", zip_files)]
+
+# only keep variables you actually need
+vars_to_keep <- c("SERIALNO", "AGEP", "SEX", "RAC1P", "PINCP", "PWGTP", "OCCP")
+
+# function to force safe types BEFORE binding
+fix_types <- function(dt) {
+  id_vars <- intersect(c("SERIALNO", "SPORDER", "PUMA", "STATEFIP", "ST"), names(dt))
+  for (v in id_vars) dt[[v]] <- as.character(dt[[v]])
+  return(dt)
+}
+
+all_data <- list()
+counter <- 1
+
+for(zip_file in zip_files){
+  cat("Processing:", zip_file, "\n")
+  
+  # list zip contents
+  zip_contents <- unzip(zip_file, list=TRUE)$Name
+  
+  # keep only CSVs & skip OS artifacts
+  csv_files <- zip_contents[grepl("\\.csv$", zip_contents) & !grepl("__MACOSX", zip_contents)]
+  if(length(csv_files) == 0) next
+  
+  # extract year safely
+  year <- as.integer(str_extract(zip_file, "\\d{4}"))
+  
+  # use a fresh temp dir for each zip
+  temp_dir <- tempdir()
+  
+  for(csv_name in csv_files){
+    unzip(zip_file, files = csv_name, exdir = temp_dir)
+    csv_path <- file.path(temp_dir, csv_name)
+    
+    # read only needed columns (suppress warnings for missing columns)
+    temp_data <- tryCatch(
+      read_csv(csv_path, col_select = any_of(vars_to_keep), guess_max = 2000),
+      error = function(e) return(NULL)
+    )
+    
+    if(is.null(temp_data)) next
+    
+    # add year column
+    temp_data$year <- year
+    
+    # standardize types BEFORE adding to list
+    temp_data <- fix_types(temp_data)
+    
+    all_data[[counter]] <- temp_data
+    counter <- counter + 1
+  }
+}
+
+# bind safely — data.table handles type conflicts cleanly
+combined_data <- rbindlist(all_data, use.names = TRUE, fill = TRUE)
+
+dim(combined_data)
+head(combined_data)
+
+```
+
+```{r}
+# Convert to character
+
+combined_data <- combined_data %>%
+  mutate(OCCP = as.character(OCCP))
+```
+
+```{r}
+tele <- read_csv("/Users/AnnaFeng_1/Downloads/onet_teleworkable_blscodes.csv") %>%
+  rename(OCCP = OCC_CODE) %>%
+  mutate(OCCP = as.character(OCCP))
+```
+```{r}
+colnames(tele)
+```
+
+
+```{r}
+library(dplyr)
+library(stringr)
+library(readr)
+library(readxl)
+
+# Load the crosswalk and tele data with proper column names
+crosswalk <- read_excel("/Users/AnnaFeng_1/Downloads/cenocc2010.xlsx") %>% 
+  select(OCCP, SOC_2010) %>%
+  mutate(
+    OCCP = str_pad(as.character(OCCP), 4, pad = "0"),
+    SOC_2010 = str_pad(as.character(SOC_2010), 7, pad = "0")
+  
+  )
+
+# Tele already has correct columns (based on your earlier output)
+tele <- tele %>%
+  rename(SOC_2010 = OCCP) %>%  # Rename OCCP to SOC_2010
+  mutate(SOC_2010 = str_pad(as.character(SOC_2010), 7, pad = "0"))
+
+# Now join in steps
+combined_data <- combined_data %>%
+  mutate(OCCP = str_pad(as.character(OCCP), 4, pad = "0")) %>%
+  left_join(crosswalk, by = "OCCP") %>%     # This adds SOC_2010 column
+  left_join(tele, by = "SOC_2010")          # This adds teleworkable column
+
+# Check the result
+colnames(combined_data)
+sum(!is.na(combined_data$teleworkable))  # How many matched?
+```
+
+
+
+```{r}
+combined_data <- combined_data %>%
+  left_join(crosswalk, by = "OCCP") %>%   # map to SOC
+  left_join(tele, by = c("SOC_2010" = "OCCP"))   # match telework by SOC
+```
+```{r}
+combined_data %>% 
+  select(OCCP) %>% 
+  distinct() %>% 
+  head(20)
+
+tele %>% 
+  head(20)
+str(tele)
+```
+
