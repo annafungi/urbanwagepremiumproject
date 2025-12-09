@@ -1,0 +1,1368 @@
+---
+title: "ECON970 Final Project"
+output: html_document
+date: "2025-11-18"
+---
+
+```{r}
+library(dplyr)
+library(readr)
+library(stringr)
+library(data.table)   # for rbindlist(), much safer for ACS
+
+main_path <- "/Users/AnnaFeng_1/Downloads/ACS"
+
+# list all zip files
+zip_files <- list.files(main_path, pattern = "\\.zip$", full.names = TRUE, recursive = TRUE)
+
+# remove housing files
+zip_files <- zip_files[!grepl("csv_htx", zip_files)]
+
+# only keep variables you actually need
+vars_to_keep <- c("SERIALNO", "AGEP", "SEX", "RAC1P", "PINCP", "PWGTP", "OCCP", "WKWN", "WKHP", "PUMA", "ST")
+
+# function to force safe types BEFORE binding
+fix_types <- function(dt) {
+  id_vars <- intersect(c("SERIALNO", "SPORDER", "PUMA", "STATEFIP", "ST"), names(dt))
+  for (v in id_vars) dt[[v]] <- as.character(dt[[v]])
+  return(dt)
+}
+
+all_data <- list()
+counter <- 1
+
+for(zip_file in zip_files){
+  cat("Processing:", zip_file, "\n")
+  
+  # list zip contents
+  zip_contents <- unzip(zip_file, list=TRUE)$Name
+  
+  # keep only CSVs & skip OS artifacts
+  csv_files <- zip_contents[grepl("\\.csv$", zip_contents) & !grepl("__MACOSX", zip_contents)]
+  if(length(csv_files) == 0) next
+  
+  # extract year safely
+  year <- as.integer(str_extract(zip_file, "\\d{4}"))
+  
+  # use a fresh temp dir for each zip
+  temp_dir <- tempdir()
+  
+  for(csv_name in csv_files){
+    unzip(zip_file, files = csv_name, exdir = temp_dir)
+    csv_path <- file.path(temp_dir, csv_name)
+    
+    # read only needed columns (suppress warnings for missing columns)
+    temp_data <- tryCatch(
+      read_csv(csv_path, col_select = any_of(vars_to_keep), guess_max = 2000),
+      error = function(e) return(NULL)
+    )
+    
+    if(is.null(temp_data)) next
+    
+    # add year column
+    temp_data$year <- year
+    
+    # standardize types BEFORE adding to list
+    temp_data <- fix_types(temp_data)
+    
+    all_data[[counter]] <- temp_data
+    counter <- counter + 1
+  }
+}
+
+# bind safely — data.table handles type conflicts cleanly
+combined_data <- rbindlist(all_data, use.names = TRUE, fill = TRUE)
+
+dim(combined_data)
+head(combined_data)
+
+```
+
+```{r}
+# COMPLETE DATA PREPARATION FROM SCRATCH
+library(dplyr)
+library(readr)
+library(stringr)
+library(readxl)
+library(tidyr)
+library(scales)
+
+# 1️⃣ Read and fix crosswalk - STANDARDIZE TO 4 DIGITS
+cw_fixed <- read_excel("/Users/AnnaFeng_1/Downloads/2018-occupation-code-list-and-crosswalk.xlsx") %>% 
+  transmute(
+    # Take last 4 digits for consistency
+    OCCP_2010 = str_sub(str_pad(as.character(`2010 Census Code`), 5, pad = "0"), -4),
+    OCCP_2018 = str_sub(str_pad(as.character(`2018 Census Code`), 5, pad = "0"), -4),
+    SOC2018_raw = as.character(`2018 SOC Code`),
+    SOC2018_clean = case_when(
+      SOC2018_raw == "none" | is.na(SOC2018_raw) ~ NA_character_,
+      str_detect(SOC2018_raw, "XX") ~ str_replace(SOC2018_raw, "XX", ""),
+      str_detect(SOC2018_raw, "000$") ~ str_sub(SOC2018_raw, 1, -4),
+      TRUE ~ SOC2018_raw
+    )
+  ) %>%
+  filter(!is.na(SOC2018_clean), SOC2018_clean != "none")
+
+#  Pivot long - now all OCCP codes are 4 digits
+cw_long_fixed <- cw_fixed %>%
+  pivot_longer(
+    cols = c(OCCP_2010, OCCP_2018),
+    names_to = "source",
+    values_to = "OCCP"
+  ) %>%
+  filter(!is.na(OCCP), !is.na(SOC2018_clean)) %>%
+  distinct(OCCP, SOC2018_clean)
+
+cat("Crosswalk summary:\n")
+cat("Unique OCCP codes:", length(unique(cw_long_fixed$OCCP)), "\n")
+cat("Sample OCCP codes:", paste(head(cw_long_fixed$OCCP, 10), collapse = ", "), "\n\n")
+
+# ⃣ Load telework file
+tele_fresh <- read_csv("/Users/AnnaFeng_1/Downloads/onet_teleworkable_blscodes.csv") %>%
+  rename(SOC2018 = OCC_CODE) %>%
+  mutate(SOC2018 = str_pad(as.character(SOC2018), 7, pad = "0"))
+
+# Create flexible telework lookup
+tele_flexible <- tele_fresh %>%
+  mutate(
+    SOC_6 = str_sub(SOC2018, 1, 6),
+    SOC_5 = str_sub(SOC2018, 1, 5),
+    SOC_4 = str_sub(SOC2018, 1, 4)
+  )
+
+tele_lookup_6 <- tele_flexible %>% group_by(SOC_6) %>% summarise(telework_6 = mean(teleworkable))
+tele_lookup_5 <- tele_flexible %>% group_by(SOC_5) %>% summarise(telework_5 = mean(teleworkable))
+tele_lookup_4 <- tele_flexible %>% group_by(SOC_4) %>% summarise(telework_4 = mean(teleworkable))
+
+# 4️⃣ CREATE THE FULL MERGED DATASET (this was missing!)
+combined_final_v2 <- combined_data %>%
+  mutate(OCCP_clean = str_pad(as.character(OCCP), 4, pad = "0")) %>%
+  left_join(cw_long_fixed, by = c("OCCP_clean" = "OCCP")) %>%
+  mutate(
+    SOC_6 = str_sub(SOC2018_clean, 1, 6),
+    SOC_5 = str_sub(SOC2018_clean, 1, 5),
+    SOC_4 = str_sub(SOC2018_clean, 1, 4)
+  ) %>%
+  left_join(tele_lookup_6, by = "SOC_6") %>%
+  left_join(tele_lookup_5, by = "SOC_5") %>%
+  left_join(tele_lookup_4, by = "SOC_4") %>%
+  mutate(teleworkable = coalesce(telework_6, telework_5, telework_4))
+
+# 5️⃣ Check match rates
+final_match_v2 <- combined_final_v2 %>%
+  summarise(
+    total = n(),
+    has_SOC = sum(!is.na(SOC2018_clean)),
+    has_telework = sum(!is.na(teleworkable)),
+    overall_rate = round(100 * has_telework / total, 2),
+    conditional_rate = round(100 * has_telework / has_SOC, 2)
+  )
+
+print("🎯 MATCH RATES:")
+print(final_match_v2)
+
+# 6️⃣ Missing breakdown
+print("=== FINAL MATCHING SUMMARY ===")
+missing_breakdown <- combined_final_v2 %>%
+  mutate(
+    match_status = case_when(
+      is.na(OCCP) ~ "Missing OCCP",
+      is.na(SOC2018_clean) ~ "OCCP not in crosswalk",
+      is.na(teleworkable) ~ "SOC not in telework data",
+      TRUE ~ "Matched"
+    )
+  ) %>%
+  count(match_status) %>%
+  mutate(pct = round(100 * n / sum(n), 2))
+
+print(missing_breakdown)
+
+# 7️⃣ Create cleaner analysis dataset
+cleaner_data <- combined_final_v2 %>%
+  filter(
+    !is.na(OCCP),
+    !is.na(teleworkable),
+    !is.na(PINCP), PINCP > 0
+  ) %>%
+  select(SERIALNO, AGEP, SEX, RAC1P, PINCP, PWGTP, OCCP = OCCP_clean, 
+         WKWN, WKHP, year, PUMA, ST, SOC2018 = SOC2018_clean, teleworkable)
+
+print("✅ Analysis dataset ready!")
+print(paste("Total observations:", comma(nrow(cleaner_data))))
+print(paste("With teleworkability:", comma(sum(!is.na(cleaner_data$teleworkable)))))
+```
+
+```{r}
+# 📊 NOW: Dingel & Neiman style analysis
+# Distribution of teleworkability
+telework_summary <- cleaner_data %>%
+  filter(!is.na(teleworkable)) %>%
+  summarise(
+    mean_telework = round(mean(teleworkable), 3),
+    median_telework = round(median(teleworkable), 3),
+    share_highly_teleworkable = round(mean(teleworkable > 0.5), 3),
+    share_not_teleworkable = round(mean(teleworkable < 0.1), 3)
+  )
+
+print(telework_summary)
+```
+
+```{r}
+# 🔍 WHO are the missing OCCP people?
+
+# Check characteristics of missing vs. non-missing OCCP
+missing_occp_profile <- combined_data %>%
+  mutate(has_occp = !is.na(OCCP)) %>%
+  group_by(has_occp) %>%
+  summarise(
+    n = n(),
+    mean_age = mean(AGEP, na.rm = TRUE),
+    mean_income = mean(PINCP[PINCP > 0], na.rm = TRUE),
+    median_income = median(PINCP[PINCP > 0], na.rm = TRUE),
+    share_zero_income = mean(PINCP == 0 | is.na(PINCP)),
+    share_worked = mean(WKWN > 0, na.rm = TRUE),
+    share_worked_fulltime = mean(WKHP >= 35, na.rm = TRUE)
+  )
+
+print("=== Missing OCCP Profile ===")
+print(missing_occp_profile)
+
+# Check employment status by OCCP presence
+work_status <- combined_data %>%
+  mutate(
+    has_occp = !is.na(OCCP),
+    worked_last_year = !is.na(WKWN) & WKWN > 0,
+    has_income = !is.na(PINCP) & PINCP > 0
+  ) %>%
+  group_by(has_occp, worked_last_year, has_income) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  arrange(desc(n))
+
+print("Work status by OCCP presence:")
+print(work_status)
+
+# What % of missing OCCP are children/students/retirees?
+age_breakdown <- combined_data %>%
+  mutate(
+    has_occp = !is.na(OCCP),
+    age_category = case_when(
+      AGEP < 16 ~ "Under 16 (not working age)",
+      AGEP >= 65 ~ "65+ (retirement age)",
+      TRUE ~ "Working age (16-64)"
+    )
+  ) %>%
+  group_by(has_occp, age_category) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(has_occp) %>%
+  mutate(pct = round(100 * n / sum(n), 1))
+
+print("Age breakdown:")
+print(age_breakdown)
+```
+
+```{r}
+library(tidycensus)
+library(dplyr)
+library(stringr)
+
+census_api_key("19bbc148f02b6981b6d40b6eec6db50198c8ac18", overwrite = TRUE)
+
+# Fixed function with correct GEOID parsing
+get_puma_pop <- function(yr) {
+  pop_data <- get_acs(
+    geography = "public use microdata area",
+    variables = "B01003_001",
+    year = yr,
+    survey = "acs5",
+    geometry = FALSE
+  )
+  
+  pop_data <- pop_data %>%
+    mutate(
+      state_fips = substr(GEOID, 1, 2),      # First 2 characters
+      puma_code  = substr(GEOID, 3, 7),      # Characters 3-7
+      puma_id    = paste0(state_fips, puma_code),
+      year       = as.integer(yr),
+      population = estimate,
+      log_pop    = log(population),
+      pop_density = as.numeric(scale(population))
+    ) %>%
+    select(puma_id, year, population, log_pop, pop_density)
+  
+  return(pop_data)
+}
+
+# Build the density dataset
+puma_density <- bind_rows(
+  get_puma_pop(2019),
+  get_puma_pop(2020),
+  get_puma_pop(2021),
+  get_puma_pop(2022),
+  get_puma_pop(2023)
+)
+
+# Check the IDs - should now match!
+cat("\n Sample puma_density IDs:\n")
+head(puma_density$puma_id)
+
+# Ensure analysis_data has matching puma_id format
+analysis_data <- cleaner_data %>%
+  mutate(
+    ST_char = str_pad(as.character(ST), 2, pad = "0"),
+    PUMA_char = str_pad(as.character(PUMA), 5, pad = "0"),
+    puma_id = paste0(ST_char, PUMA_char)
+  )
+
+cat("\n Sample analysis_data IDs:\n")
+head(analysis_data$puma_id)
+
+# Merge the datasets
+analysis_data_full <- analysis_data %>%
+  left_join(puma_density, by = c("puma_id", "year"))
+
+# Coverage check
+cat("\nDensity merge complete!\n")
+cat("Coverage:", round(100 * mean(!is.na(analysis_data_full$pop_density)), 1), "%\n")
+
+# Sample to verify
+analysis_data_full %>%
+  filter(!is.na(pop_density)) %>%
+  select(year, puma_id, population, pop_density, teleworkable) %>%
+  head(10)
+```
+
+```{r}
+# ========================================
+# GET POPULATION DENSITY BY CBSA
+# ========================================
+library(tidycensus)
+library(tidyverse)
+library(sf)
+library(tigris)
+
+# Get CBSA population and area for each year
+get_cbsa_density <- function(year) {
+  
+  # Get both population and land area from tidycensus
+  cbsa_data <- get_acs(
+    geography = "cbsa",
+    variables = c(
+      population = "B01003_001"  # Total population
+    ),
+    year = year,
+    survey = "acs5",
+    geometry = TRUE  # This gets us the geometry with area info
+  ) %>%
+    mutate(
+      # Calculate land area in square miles from geometry
+      land_area_sqmi = as.numeric(st_area(.)) / 2589988.11,  # Convert sq meters to sq miles
+      pop_density = estimate / land_area_sqmi,
+      cbsa_code = GEOID,
+      population = estimate,
+      year = year
+    ) %>%
+    st_drop_geometry() %>%
+    select(cbsa_code, year, population, land_area_sqmi, pop_density)
+  
+  return(cbsa_data)
+}
+
+# Get density for all your years
+cat("Downloading CBSA density data...\n")
+cbsa_density <- bind_rows(
+  get_cbsa_density(2019),
+  get_cbsa_density(2020),
+  get_cbsa_density(2021),
+  get_cbsa_density(2022)
+)
+
+cat("\n Density data downloaded!\n")
+cat("Total CBSA-years:", nrow(cbsa_density), "\n")
+
+# Summary
+cat("\nDensity data summary:\n")
+print(summary(cbsa_density$pop_density))
+
+# Sample of highest density metros
+cat("\nTop 10 densest metros (2022):\n")
+cbsa_density %>%
+  filter(year == 2022) %>%
+  arrange(desc(pop_density)) %>%
+  select(cbsa_code, population, land_area_sqmi, pop_density) %>%
+  head(10) %>%
+  print()
+
+# Check for any missing values
+cat("\nMissing values:\n")
+cat("Population:", sum(is.na(cbsa_density$population)), "\n")
+cat("Land area:", sum(is.na(cbsa_density$land_area_sqmi)), "\n")
+cat("Pop density:", sum(is.na(cbsa_density$pop_density)), "\n")
+```
+
+```{r}
+# ========================================
+# CREATE FINAL ANALYSIS DATASET - FIXED
+# ========================================
+library(tidyverse)
+library(scales)
+
+cat("Building final analysis dataset...\n\n")
+
+# Step 1: Start with combined_data and add geographic identifiers
+analysis_data_full <- combined_data %>%
+  # Filter for valid workers with occupation data
+  filter(
+    !is.na(OCCP),
+    !is.na(PINCP), PINCP > 0,
+    !is.na(WKWN), WKWN > 0,
+    !is.na(WKHP), WKHP > 0
+  ) %>%
+  # Create identifiers - FIX: OCCP to 4 digits to match crosswalk
+  mutate(
+    ST_char = str_pad(as.character(ST), 2, pad = "0"),
+    PUMA_char = str_pad(as.character(PUMA), 5, pad = "0"),
+    puma_id = paste0(ST_char, PUMA_char),
+    OCCP_clean = str_pad(as.character(OCCP), 4, pad = "0")  # 4 digits!
+  )
+
+cat("✓ Step 1: Filtered to valid workers\n")
+cat("  Observations:", comma(nrow(analysis_data_full)), "\n\n")
+
+# Step 2: Add teleworkability scores
+analysis_data_full <- analysis_data_full %>%
+  # Join to occupation crosswalk
+  left_join(cw_long_fixed %>% select(OCCP, SOC2018_clean), 
+            by = c("OCCP_clean" = "OCCP")) %>%
+  # Create SOC levels for hierarchical matching
+  mutate(
+    SOC_6 = str_sub(SOC2018_clean, 1, 6),
+    SOC_5 = str_sub(SOC2018_clean, 1, 5),
+    SOC_4 = str_sub(SOC2018_clean, 1, 4)
+  ) %>%
+  # Join telework data at different levels
+  left_join(tele_lookup_6, by = "SOC_6") %>%
+  left_join(tele_lookup_5, by = "SOC_5") %>%
+  left_join(tele_lookup_4, by = "SOC_4") %>%
+  # Take most specific match available
+  mutate(teleworkable = coalesce(telework_6, telework_5, telework_4)) %>%
+  # Keep only observations with telework data
+  filter(!is.na(teleworkable))
+
+cat("✓ Step 2: Merged teleworkability\n")
+cat("  Observations with telework data:", comma(nrow(analysis_data_full)), "\n")
+cat("  Match rate:", round(100 * nrow(analysis_data_full) / 
+    nrow(filter(combined_data, !is.na(OCCP), !is.na(PINCP), PINCP > 0, 
+                !is.na(WKWN), WKWN > 0, !is.na(WKHP), WKHP > 0)), 1), "%\n\n")
+
+# Step 3: Create wage and work variables
+analysis_data_full <- analysis_data_full %>%
+  mutate(
+    # Calculate annual hours worked
+    annual_hours = WKWN * WKHP,
+    
+    # annual wage
+    annual_wage = PINCP,
+    
+    # Hourly wage
+    hourly_wage = PINCP / annual_hours,
+    
+    # Log wage (dependent variable)
+    ln_wage = log(hourly_wage),
+    
+    # Treatment/period indicators
+    post2020 = as.numeric(year >= 2020),
+    
+    # Work intensity
+    part_time = as.numeric(WKHP < 35),
+    full_time = as.numeric(WKHP >= 35),
+    
+    # Demographics
+    female = as.numeric(SEX == 2),
+    age_sq = AGEP^2,
+    
+    # Race categories
+    white = as.numeric(RAC1P == 1),
+    black = as.numeric(RAC1P == 2),
+    asian = as.numeric(RAC1P == 6),
+    
+    # Standardize teleworkability within year
+    telework_std = ave(teleworkable, year, FUN = scale))
+
+top_code_threshold <- quantile(analysis_data_full$annual_wage, 0.995, na.rm = TRUE) 
+
+top_coded_values <- analysis_data_full %>%
+  filter(annual_wage >= top_code_threshold) %>%
+  count(annual_wage) %>%
+  filter(n > 100) %>%  # Common top-coded values appear frequently
+  pull(annual_wage)
+
+cat("Top-coded income values detected:", paste(top_coded_values, collapse = ", "), "\n")
+
+# Flag problematic observations
+analysis_data_full <- analysis_data_full %>%
+  mutate(
+    top_coded = annual_wage %in% top_coded_values,
+    low_hours = WKHP < 20 | WKWN < 20,  # These inflate hourly wages
+    extreme_hourly = annual_wage > 200
+  )
+
+# Report extent of the problem
+flag_summary <- analysis_data_full %>%
+  summarise(
+    total = n(),
+    top_coded = sum(top_coded),
+    low_hours = sum(low_hours),
+    extreme_hourly = sum(extreme_hourly),
+    pct_flagged = round(100 * sum(top_coded | low_hours | extreme_hourly) / n(), 2)
+  )
+
+cat("\nObservations flagged:\n")
+print(flag_summary)
+
+# Filter out problematic cases
+analysis_data_full <- analysis_data_full %>%
+  filter(
+    !top_coded,           # Remove ACS top-coded incomes
+    !low_hours,           # Remove unreliable hourly wage calculations
+    hourly_wage >= 5,     # Remove implausibly low wages
+    hourly_wage <= 200,   # Remove extreme outliers
+    !is.na(hourly_wage),
+    !is.infinite(hourly_wage)
+  ) %>%
+  mutate(
+    ln_wage = log(hourly_wage)  # Recalculate after filtering
+  ) %>%
+  filter(
+    !is.na(ln_wage),
+    !is.infinite(ln_wage)
+  )
+
+cat("\nAfter filtering:\n")
+cat("Remaining observations:", comma(nrow(analysis_data_full)), "\n")
+
+# Summary
+cat("\n========================================\n")
+cat("FINAL ANALYSIS DATASET SUMMARY\n")
+cat("========================================\n\n")
+
+cat("Total observations:", comma(nrow(analysis_data_full)), "\n")
+cat("Years covered:", paste(sort(unique(analysis_data_full$year)), collapse = ", "), "\n")
+cat("States covered:", length(unique(analysis_data_full$ST)), "\n")
+cat("PUMAs covered:", length(unique(analysis_data_full$puma_id)), "\n\n")
+
+# Summary by year
+cat("--- Summary by Year ---\n")
+summary_by_year <- analysis_data_full %>%
+  group_by(year) %>%
+  summarise(
+    n = n(),
+    mean_wage = mean(hourly_wage),
+    median_wage = median(hourly_wage),
+    mean_telework = mean(teleworkable),
+    share_fulltime = mean(full_time),
+    mean_age = mean(AGEP),
+    share_female = mean(female),
+    .groups = "drop"
+  )
+print(summary_by_year, n = Inf)
+
+cat("\nanalysis dataset ready for regression!\n")
+```
+
+```{r}
+# Check 1: What do your OCCP codes look like?
+cat("Sample OCCP codes from combined_data:\n")
+combined_data %>% 
+  filter(!is.na(OCCP)) %>% 
+  head(20) %>% 
+  pull(OCCP) %>% 
+  print()
+
+# Check 2: What do your crosswalk OCCP codes look like?
+cat("\nSample OCCP codes from cw_long_fixed:\n")
+head(cw_long_fixed$OCCP, 20)
+
+# Check 3: Are they the same format/length?
+cat("\nOCCP format comparison:\n")
+cat("combined_data OCCP class:", class(combined_data$OCCP), "\n")
+cat("cw_long_fixed OCCP class:", class(cw_long_fixed$OCCP), "\n")
+cat("combined_data OCCP sample length:", nchar(as.character(combined_data$OCCP[1])), "\n")
+cat("cw_long_fixed OCCP sample length:", nchar(as.character(cw_long_fixed$OCCP[1])), "\n")
+
+# Check 4: How many OCCP codes are in each dataset?
+cat("\nUnique OCCP codes:\n")
+cat("combined_data:", length(unique(combined_data$OCCP[!is.na(combined_data$OCCP)])), "\n")
+cat("cw_long_fixed:", length(unique(cw_long_fixed$OCCP)), "\n")
+
+# Check 5: Do any codes match?
+overlap <- intersect(
+  as.character(combined_data$OCCP[!is.na(combined_data$OCCP)]),
+  as.character(cw_long_fixed$OCCP)
+)
+cat("Overlapping OCCP codes:", length(overlap), "\n")
+```
+
+# EMPIRICAL STRATEGY SECTION
+
+```{r}
+# ========================================
+# EMPIRICAL ANALYSIS
+# ========================================
+library(fixest)  # For fast fixed effects regression
+library(tidyverse)
+library(modelsummary)
+library(kableExtra)
+
+cat("Preparing data for regression analysis...\n\n")
+
+# Create standardized variables for regression
+reg_data <- analysis_data_full %>%
+  filter(!is.na(pop_density)) %>%  # Use only observations with density data
+  mutate(
+    # Standardize continuous variables for interpretation
+    telework_z = scale(teleworkable)[,1],
+    density_z = scale(pop_density)[,1],
+    age_z = scale(AGEP)[,1],
+    
+    # Create interaction terms
+    telework_post = teleworkable * post2020,
+    telework_density = teleworkable * pop_density,
+    post_density = post2020 * pop_density,
+    telework_post_density = teleworkable * post2020 * pop_density,
+    
+    # Factors for fixed effects
+    puma_factor = as.factor(puma_id),
+    year_factor = as.factor(year),
+    state_factor = as.factor(ST)
+  )
+
+cat("Regression dataset:\n")
+cat("  Observations:", scales::comma(nrow(reg_data)), "\n")
+cat("  Years:", paste(sort(unique(reg_data$year)), collapse = ", "), "\n")
+cat("  Mean teleworkability:", round(mean(reg_data$teleworkable), 3), "\n")
+cat("  Mean log wage:", round(mean(reg_data$ln_wage), 3), "\n\n")
+
+# ========================================
+# SPECIFICATION 1: SIMPLIFIED CROSS-SECTIONAL
+# ========================================
+cat("========================================\n")
+cat("SPECIFICATION 1: CROSS-SECTIONAL BASELINE\n")
+cat("========================================\n\n")
+
+# Run for each year separately to show evolution
+cross_sectional_models <- list()
+
+for (yr in sort(unique(reg_data$year))) {
+  data_year <- reg_data %>% filter(year == yr)
+  
+  model <- feols(
+    ln_wage ~ teleworkable + pop_density + teleworkable:pop_density,
+    data = data_year,
+    weights = ~PWGTP,
+    vcov = "HC1"
+  )
+  
+  cross_sectional_models[[paste0("Year_", yr)]] <- model
+}
+
+# Display results
+cat("Cross-sectional results by year:\n")
+modelsummary(
+  cross_sectional_models,
+  stars = c('*' = 0.1, '**' = 0.05, '***' = 0.01),
+  gof_map = c("nobs", "r.squared"),
+  output = "markdown"
+)
+
+# ========================================
+# SPECIFICATION 2: FULL PANEL DID
+# ========================================
+cat("\n========================================\n")
+cat("SPECIFICATION 2: DIFFERENCE-IN-DIFFERENCES PANEL\n")
+cat("========================================\n\n")
+
+# Model 1: Basic DID without density
+did_basic <- feols(
+  ln_wage ~ teleworkable * post2020 | year_factor + puma_factor,
+  data = reg_data,
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+did_triple_adjusted <- feols(
+  ln_wage ~ teleworkable + post2020 + teleworkable:post2020 +
+            teleworkable:pop_density + post2020:pop_density + 
+            teleworkable:post2020:pop_density +
+            AGEP + age_sq + female + white + black + asian + part_time |
+            year_factor + puma_factor,
+  data = reg_data,
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+# Model 4: Add individual controls
+did_controls <- feols(
+  ln_wage ~ teleworkable * post2020 * pop_density + 
+            AGEP + age_sq + female + white + black + asian + 
+            part_time | year_factor + puma_factor,
+  data = reg_data,
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+# Model 5: Add state-year fixed effects (most stringent)
+did_state_year <- feols(
+  ln_wage ~ teleworkable * post2020 * pop_density + 
+            AGEP + age_sq + female + white + black + asian + 
+            part_time | year_factor + puma_factor + state_factor^year_factor,
+  data = reg_data,
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+# Display main results
+cat("Difference-in-Differences Results:\n\n")
+modelsummary(
+  list(
+    "Basic DID" = did_basic,
+    "Add Density" = did_density,
+    "Triple Diff" = did_triple,
+    "Add Controls" = did_controls,
+    "State×Year FE" = did_state_year
+  ),
+  stars = c('*' = 0.1, '**' = 0.05, '***' = 0.01),
+  coef_rename = c(
+    "teleworkable" = "Teleworkability",
+    "post2020" = "Post-2020",
+    "pop_density" = "Population Density",
+    "teleworkable:post2020" = "Telework × Post-2020",
+    "teleworkable:pop_density" = "Telework × Density",
+    "post2020:pop_density" = "Post-2020 × Density",
+    "teleworkable:post2020:pop_density" = "Telework × Post × Density",
+    "AGEP" = "Age",
+    "age_sq" = "Age²",
+    "female" = "Female",
+    "part_time" = "Part-time"
+  ),
+  gof_map = c("nobs", "r.squared", "FE: year_factor", "FE: puma_factor"),
+  output = "markdown"
+)
+
+# ========================================
+# EXTRACT KEY COEFFICIENTS
+# ========================================
+cat("\n========================================\n")
+cat("KEY COEFFICIENT: TRIPLE INTERACTION\n")
+cat("========================================\n\n")
+
+# Get the triple interaction coefficient from your main model
+triple_coef <- coef(did_controls)["teleworkable:post2020:pop_density"]
+triple_se <- se(did_controls)["teleworkable:post2020:pop_density"]
+triple_t <- triple_coef / triple_se
+triple_p <- 2 * pt(-abs(triple_t), df = did_controls$nobs - length(coef(did_controls)))
+
+cat("Telework × Post-2020 × Density:\n")
+cat("  Coefficient:", round(triple_coef, 4), "\n")
+cat("  Std. Error:", round(triple_se, 4), "\n")
+cat("  t-statistic:", round(triple_t, 2), "\n")
+cat("  p-value:", format.pval(triple_p, digits = 3), "\n\n")
+
+# Interpretation
+if (triple_p < 0.05) {
+  direction <- ifelse(triple_coef > 0, "increased", "decreased")
+  cat("INTERPRETATION:\n")
+  cat("After 2020, the wage premium for teleworkable jobs in dense areas\n")
+  cat(direction, "significantly. For a 1-SD increase in both teleworkability\n")
+  cat("and density, wages changed by approximately", 
+      round(triple_coef * 100, 2), "% post-2020.\n")
+} else {
+  cat("The triple interaction is not statistically significant at the 5% level.\n")
+}
+
+# ========================================
+# ROBUSTNESS CHECKS
+# ========================================
+cat("\n========================================\n")
+cat("ROBUSTNESS CHECKS\n")
+cat("========================================\n\n")
+
+# --- Flag top-coded wages (ACS top-code at $200/hour) ---
+library(dplyr)   # Provides %>%
+library(fixest)  # For feols
+library(modelsummary)  # For modelsummary
+library(gt)      # For gt tables
+
+reg_data <- reg_data %>%
+  mutate(top_coded = hourly_wage >= 200)
+
+# --- 1. Exclude extreme wages and top-coded ---
+robust_no_extremes <- feols(
+  ln_wage ~ teleworkable * post2020 * pop_density + 
+            AGEP + age_sq + female + white + black + asian + part_time | 
+            year_factor + puma_factor,
+  data = reg_data %>% filter(hourly_wage > 5, hourly_wage < 200, !top_coded),
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+# --- 2. Full-time workers only ---
+robust_fulltime <- feols(
+  ln_wage ~ teleworkable * post2020 * pop_density + 
+            AGEP + age_sq + female + white + black + asian | 
+            year_factor + puma_factor,
+  data = reg_data %>% filter(full_time == 1),
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+# --- 3. Alternative density measure (log population) ---
+robust_log_pop <- feols(
+  ln_wage ~ teleworkable * post2020 * log_pop + 
+            AGEP + age_sq + female + white + black + asian + part_time | 
+            year_factor + puma_factor,
+  data = reg_data,
+  weights = ~PWGTP,
+  vcov = ~puma_factor
+)
+
+# --- Create nicely formatted table ---
+models <- list(
+  "Main" = did_controls,
+  "No Extremes" = robust_no_extremes,
+  "Full-time Only" = robust_fulltime,
+  "Log Population" = robust_log_pop
+)
+
+# Use modelsummary to create a gt table
+tbl <- modelsummary(
+  models,
+  stars = c('*' = 0.1, '**' = 0.05, '***' = 0.01),
+  coef_omit = "AGEP|age_sq|female|white|black|asian|part_time",
+  gof_map = c("nobs", "r.squared"),
+  
+  output = "gt"
+)
+
+# Highlight the triple interaction
+tbl <- tbl %>%
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_body(
+      columns = everything(),
+      rows = grepl("teleworkable \\* post2020 \\* pop_density|teleworkable \\* post2020 \\* log_pop", tbl$`_rowname`)
+    )
+  ) %>%
+  tab_header(
+    title = md("**Robustness Checks: Triple Interaction Effects**"),
+    subtitle = "Dependent variable: log hourly wage"
+  ) %>%
+  tab_options(
+    heading.title.font.size = 20,
+    heading.title.font.weight = "bold",
+    heading.subtitle.font.size = 14,
+    table.font.size = 12,
+    table.width = pct(100)
+  )
+
+tbl
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+### 1. Basic distribution check
+summary(reg_data$hourly_wage)
+quantile(reg_data$hourly_wage, probs = c(.5, .9, .95, .99, .995, .999), na.rm = TRUE)
+
+
+### 2. Identify the max values
+max_wage <- max(reg_data$hourly_wage, na.rm = TRUE)
+max_wage
+reg_data %>% filter(hourly_wage == max_wage)
+
+
+### 3. View the top 50 highest-wage observations
+reg_data %>%
+  arrange(desc(hourly_wage)) %>%
+  head(50)
+
+
+### 4. See how many observations exceed common cutoffs
+reg_data %>% filter(hourly_wage > 100) %>% summarise(count = n())
+reg_data %>% filter(hourly_wage > 150) %>% summarise(count = n())
+reg_data %>% filter(hourly_wage > 200) %>% summarise(count = n())
+reg_data %>% filter(hourly_wage > 300) %>% summarise(count = n())
+
+
+### 5. Inspect extreme cases specifically
+suspicious <- reg_data %>% 
+  filter(hourly_wage > 200) %>%
+  select(hourly_wage, AGEP, WKHP, WKWN, PWGTP, teleworkable, pop_density)
+
+### 6. Visual check for outliers
+ggplot(reg_data, aes(hourly_wage)) +
+  geom_histogram(bins = 200) +
+  xlim(0, 500)
+
+
+### 7. Check for classic ACS top-coding pattern
+# Top-coded annual wage for ACS is often around $200,000
+top_code_annual <- 200000
+
+reg_data <- reg_data %>%
+  mutate(annual_wage = hourly_wage * WKHP * WKWN) %>%
+  filter(annual_wage >= top_code_annual) %>%
+  select(hourly_wage, annual_wage, WKHP, WKWN, AGEP) %>%
+  head(30)
+
+library(dplyr)
+library(ggplot2)
+library(fixest)
+library(modelsummary)
+
+### ------------------------------------
+### 1. Detect top-coded income values
+### ------------------------------------
+
+# Find extreme annual wage clusters (top 0.5% cutoff)
+cut <- quantile(reg_data$annual_wage, 0.995, na.rm = TRUE)
+
+colnames(reg_data)
+top_vals <- reg_data %>%
+  filter(annual_wage >= cut) %>%
+  count(annual_wage) %>%
+  arrange(desc(n)) %>%
+  pull(annual_wage)
+
+top_vals
+# This prints values like 200000, 248500, 250000, 571000, etc.
+
+
+### ------------------------------------
+### 2. Flag top-coded ACS observations
+### ------------------------------------
+reg_data <- reg_data %>%
+  mutate(
+    top_coded = annual_wage %in% top_vals,
+    low_hours  = WKHP < 20 | WKWN < 20,   # These cause inflated hourly wages
+    extreme_hourly = hourly_wage > 200    # optional simple flag
+  )
+
+
+### ------------------------------------
+### 3. Inspect the problematic rows
+### ------------------------------------
+reg_data %>%
+  filter(top_coded | extreme_hourly | low_hours) %>%
+  arrange(desc(hourly_wage)) %>%
+  select(hourly_wage, annual_wage, WKHP, WKWN, AGEP) %>%
+  head(50)
+
+
+### ------------------------------------
+### 4. Summary of how many cases to worry about
+### ------------------------------------
+summary_table <- reg_data %>% summarise(
+  total = n(),
+  top_coded = sum(top_coded),
+  low_hours = sum(low_hours),
+  extreme_hourly = sum(extreme_hourly),
+  both_top_and_low_hours = sum(top_coded & low_hours)
+)
+
+summary_table
+
+
+### ------------------------------------
+### 5. Create cleaned versions of the dataset
+### ------------------------------------
+
+# Clean version A: Drop explicit ACS top-coded incomes
+reg_clean_topdrop <- reg_data %>%
+  filter(!top_coded)
+
+# Clean version B: Trim top 1% of hourly wages
+p99 <- quantile(reg_data$hourly_wage, 0.99, na.rm = TRUE)
+reg_clean_trim <- reg_data %>%
+  filter(hourly_wage < p99)
+
+# Clean version C: Winsorize hourly wage
+reg_data <- reg_data %>%
+  mutate(
+    wage_wins = pmin(hourly_wage, p99)
+  )
+
+# Clean version D: Drop low-hours cases (these inflate hourly wage)
+reg_clean_hours <- reg_data %>%
+  filter(!(WKHP < 20 | WKWN < 20))
+
+
+### ------------------------------------
+### 6. Optional: Run your DiD model on all cleaned datasets
+### ------------------------------------
+
+run_did <- function(data, outcome = "ln_wage") {
+  feols(
+    as.formula(paste0(outcome, " ~ teleworkable * post2020 * pop_density +
+                       AGEP + age_sq + female + white + black + asian + part_time |
+                       year_factor + puma_factor")),
+    data = data,
+    weights = ~PWGTP,
+    vcov = ~puma_factor
+  )
+}
+
+models <- list(
+  "Main"        = run_did(reg_data),
+  "Drop Top-Coded" = run_did(reg_clean_topdrop),
+  "Trim P99"    = run_did(reg_clean_trim),
+  "Winsorized"  = run_did(reg_data, outcome = "wage_wins"),
+  "Drop Low Hours" = run_did(reg_clean_hours)
+)
+
+modelsummary(
+  models,
+  coef_omit = "AGEP|age_sq|female|white|black|asian|part_time",
+  stars = c('*' = 0.1, '**' = 0.05, '***' = 0.01),
+  gof_map = c("nobs", "r.squared"),
+  output = "markdown"
+)
+
+
+
+```
+
+
+```{r}
+library(gt)
+library(gtExtras)
+library(tidyverse)
+
+# ========================================
+# TABLE 1: CROSS-SECTIONAL RESULTS BY YEAR
+# ========================================
+cross_sect_results <- data.frame(
+  Variable = c("(Intercept)", "Teleworkable", "Population Density", "Telework × Density",
+               "Num.Obs.", "R2"),
+  `2019` = c("2.866***\n(0.002)", "0.526***\n(0.003)", "0.012***\n(0.002)", "-0.001\n(0.003)",
+             "600,087", "0.071"),
+  `2020` = c("2.973***\n(0.003)", "0.488***\n(0.004)", "0.011***\n(0.002)", "0.001\n(0.004)",
+             "447,038", "0.057"),
+  `2021` = c("3.014***\n(0.002)", "0.486***\n(0.003)", "0.016***\n(0.002)", "-0.000\n(0.003)",
+             "573,462", "0.057"),
+  `2022` = c("2.994***\n(0.002)", "0.520***\n(0.003)", "0.005***\n(0.002)", "-0.009***\n(0.003)",
+             "619,057", "0.069"),
+  check.names = FALSE
+)
+
+# Separate main rows and summary rows
+main_rows <- cross_sect_results[1:(nrow(cross_sect_results)-2), ]
+summary_rows <- cross_sect_results[(nrow(cross_sect_results)-1):nrow(cross_sect_results), ]
+
+# Reverse the main rows
+main_rows <- main_rows[nrow(main_rows):1, ]
+
+# Combine back
+cross_sect_results <- rbind(main_rows, summary_rows)
+
+# Then pipe into gt()
+cross_sect_results %>%
+  gt() %>%
+  tab_header(
+    title = md("**Table 1: Cross-Sectional Results by Year**"),
+    subtitle = "Dependent Variable: Log Hourly Wage"
+  ) %>%
+  tab_spanner(label = "Year", columns = c(`2019`, `2020`, `2021`, `2022`)) %>%
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_column_labels()
+  ) %>%
+  tab_options(
+    heading.title.font.size = 20,
+    heading.title.font.weight = "bold",
+    heading.subtitle.font.size = 14,
+    heading.subtitle.font.weight = "normal",
+    table.font.names = "Latin Modern Roman",
+    table.font.size = 13,
+    table.width = pct(90)
+  ) %>%
+  opt_row_striping() %>%
+  tab_footnote(
+    footnote = "Robust standard errors in parentheses. *** p<0.01, ** p<0.05, * p<0.1"
+  )
+
+
+# ========================================
+# TABLE 2: DID RESULTS
+# ========================================
+triple_row <- did_results[did_results$Variable == "Telework × Post × Density", ]
+did_results <- did_results[did_results$Variable != "Telework × Post × Density", ]
+did_results <- rbind(
+  did_results[1:2, ],
+  triple_row,
+  did_results[3:nrow(did_results), ]
+)
+
+did_results %>%
+  gt() %>%
+  tab_header(
+    title = md("**Table 2: Difference-in-Differences Results**")) %>%
+  tab_spanner(label = "Model Specification", columns = c(Basic, `Add Density`, `Triple Diff`, `Full Model`)) %>%
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_body(rows = c(1,2,3))  # updated: triple row is now row 3
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#f0f0f0"),
+    locations = cells_body(rows = c(7,11))
+  ) %>%
+  tab_footnote(
+    footnote = "Standard errors clustered at PUMA level in parentheses. Controls include age, age², gender, race, and part-time status. *** p<0.01, ** p<0.05, * p<0.1"
+  ) %>%
+  fmt_markdown(columns = everything()) %>%
+  tab_options(
+    heading.title.font.size = 20,       # make title bigger
+    heading.title.font.weight = "bold", # make title bold
+    heading.subtitle.font.size = 14,    # subtitle size
+    heading.subtitle.font.weight = "normal",
+    table.font.names = "Latin Modern Roman",
+    table.font.size = 12,
+    table.width = pct(100)
+  ) %>%
+  opt_row_striping()
+
+
+# ========================================
+# TABLE 3: ROBUSTNESS CHECKS
+# ========================================
+robust_table <- data.frame(
+  Variable = c("Teleworkability", "Telework × Post-2020", "Triple Interaction", "", "Sample Restriction", "Num.Obs.", "R²"),
+  Main = c("0.399***\n(0.005)", "-0.042***\n(0.004)", "0.002\n(0.004)", "", "Full sample", "2,239,644", "0.216"),
+  `No Extremes` = c("0.357***\n(0.004)", "-0.041***\n(0.003)", "0.003\n(0.003)", "", "Wage $5-$200/hr", "2,096,821", "0.232"),
+  `Full-time` = c("0.409***\n(0.006)", "-0.034***\n(0.004)", "-0.003\n(0.004)", "", "≥35 hrs/week", "1,706,688", "0.229"),
+  check.names = FALSE
+)
+
+robust_table %>%
+  gt() %>%
+  tab_header(
+    title = md("**Table 3: Robustness Checks**")
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#f0f0f0"),
+    locations = cells_body(rows = 4)
+  ) %>%
+  tab_footnote(
+    footnote = "All models include year FE, PUMA FE, and individual controls. Standard errors clustered at PUMA level."
+  ) %>%
+  fmt_markdown(columns = everything()) %>%
+  tab_options(
+    table.font.names = "Latin Modern Roman",
+    table.font.size = 12,
+    heading.title.font.size = 16
+  ) %>%
+  opt_row_striping()
+
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+# Clean data
+reg_data_clean <- reg_data %>% 
+  filter(!is.na(teleworkable))
+
+# ========================================
+# FIGURE 1: Wage Trends by Teleworkability
+# ========================================
+p1 <- reg_data_clean %>%
+  mutate(telework_group = cut(teleworkable, 
+                               breaks = c(0, 0.33, 0.67, 1),
+                               labels = c("Low\n(0-0.33)", 
+                                          "Medium\n(0.33-0.67)", 
+                                          "High\n(0.67-1.0)"),
+                              include.lowest = TRUE)) %>%
+  group_by(year, telework_group) %>%
+  summarize(mean_wage = mean(hourly_wage), .groups = "drop") %>%
+  ggplot(aes(x = year, y = mean_wage, color = telework_group, group = telework_group)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) +
+  geom_vline(xintercept = 2019.5, linetype = "dashed", alpha = 0.5, color = "gray40") +
+  annotate("text", x = 2019.3, y = 52, label = "COVID-19", angle = 90, size = 3, color = "gray40") +
+  scale_color_manual(values = c("grey20", "grey50", "grey80")) +
+  labs(title = "Figure 1: Mean Hourly Wage by Teleworkability",
+       x = NULL,
+       y = "Hourly Wage ($)",
+       color = "Teleworkability") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    text = element_text(family = "serif")
+  )
+
+ggsave("figure1_wage_trends.png", p1, width = 8, height = 5, dpi = 300)
+
+# ========================================
+# FIGURE 2: Distribution of Teleworkability
+# ========================================
+p2 <- reg_data_clean %>%
+  ggplot(aes(x = teleworkable)) +
+  geom_histogram(bins = 40, fill = "grey19", alpha = 0.7, color = "white") +
+  labs(title = "Figure 2: Distribution of Teleworkability",
+       x = "Teleworkability Score",
+       y = "Count (thousands)") +
+  scale_y_continuous(labels = function(x) x/1000) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    panel.grid.minor = element_blank(),
+    text = element_text(family = "serif")
+  )
+
+ggsave("figure2_telework_distribution.png", p2, width = 6, height = 5, dpi = 300)
+```
+
+
+```{r}
+# ======================================================
+# LIBRARIES
+# ======================================================
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(scales)
+library(gt)
+library(webshot)
+
+# install PhantomJS once
+webshot::install_phantomjs()
+
+# ======================================================
+# FUNCTION TO SAVE GT TABLE AS PNG
+# ======================================================
+safe_gt_save_png <- function(gt_table, file_png) {
+  temp_html <- tempfile(fileext = ".html")
+  gt::gtsave(gt_table, temp_html)     # save HTML
+  webshot::webshot(temp_html, file_png, zoom = 2)  # screenshot → PNG
+}
+
+# ======================================================
+# FILTER AND PREPARE DATA
+# ======================================================
+reg_data <- reg_data %>%
+  filter(
+    AGEP >= 25, AGEP <= 54,
+    WKWN >= 40,
+    WKHP >= 35,
+    !is.na(ln_wage)
+  ) %>%
+  mutate(
+    high_density = as.numeric(pop_density > median(pop_density))
+  )
+
+# ======================================================
+# T-TESTS BY HIGH/LOW DENSITY
+# ======================================================
+vars_to_test <- c("ln_wage", "hourly_wage", "teleworkable", "AGEP", "female", "full_time")
+
+t_test_results <- map_df(vars_to_test, function(var) {
+  x <- reg_data[[var]]
+  g <- reg_data$high_density
+
+  if (var(x[g == 0], na.rm = TRUE) == 0 || var(x[g == 1], na.rm = TRUE) == 0) {
+    tibble(
+      Variable = var,
+      t_statistic = NA_real_
+    )
+  } else {
+    test <- t.test(x ~ g)
+    tibble(
+      Variable = var,
+      t_statistic = test$statistic
+    )
+  }
+})
+
+# ======================================================
+# TABLE 1 DATA SUMMARY
+# ======================================================
+table1_data <- reg_data %>%
+  mutate(density_group = ifelse(high_density == 1, "High Density", "Low Density")) %>%
+  group_by(density_group) %>%
+  summarise(
+    N = n(),
+    `Mean Log Wage` = mean(ln_wage),
+    `Mean Hourly Wage ($)` = mean(hourly_wage),
+    `Teleworkability` = mean(teleworkable),
+    `Population Density` = mean(pop_density),
+    `Age` = mean(AGEP),
+    `Female (%)` = 100 * mean(female),
+    `White (%)` = 100 * mean(white),
+    `Full-time (%)` = 100 * mean(full_time),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(-density_group) %>%
+  pivot_wider(names_from = density_group, values_from = value)
+
+# ======================================================
+# MAP VARIABLE NAMES TO T-TESTS
+# ======================================================
+var_map <- tibble(
+  t_var = vars_to_test,
+  name = c("Mean Log Wage", "Mean Hourly Wage ($)", "Teleworkability", "Age", "Female (%)", "Full-time (%)")
+)
+
+t_test_clean <- t_test_results %>%
+  left_join(var_map, by = c("Variable" = "t_var")) %>%
+  select(Variable = name, t_statistic)
+
+# ======================================================
+# MERGE TABLE 1 DATA WITH T-STATISTICS
+# ======================================================
+table1_with_t <- table1_data %>%
+  left_join(t_test_clean, by = c("name" = "Variable"))
+
+# ======================================================
+# FORMAT TABLE 1 FOR DISPLAY
+# ======================================================
+table1_formatted <- table1_with_t %>%
+  mutate(
+    `Low Density` = case_when(
+      name == "N" ~ comma(`Low Density`),
+      name == "Mean Hourly Wage ($)" ~ dollar(round(`Low Density`, 2)),
+      name == "Population Density" ~ comma(round(`Low Density`, 0)),
+      TRUE ~ sprintf("%.3f", `Low Density`)
+    ),
+    `High Density` = case_when(
+      name == "N" ~ comma(`High Density`),
+      name == "Mean Hourly Wage ($)" ~ dollar(round(`High Density`, 2)),
+      name == "Population Density" ~ comma(round(`High Density`, 0)),
+      TRUE ~ sprintf("%.3f", `High Density`)
+    ),
+    `t-statistic` = ifelse(is.na(t_statistic), "", sprintf("%.2f", t_statistic))
+  ) %>%
+  rename(Variable = name) %>%
+  select(Variable, `Low Density`, `High Density`, `t-statistic`)
+
+# ======================================================
+# CREATE GT TABLE AND SAVE AS PNG
+# ======================================================
+table1_gt <- table1_formatted %>%
+  gt() %>%
+  tab_header(
+    title = md("**Table 1: Summary Statistics by Metropolitan Density**"),
+    subtitle = "American Community Survey, 2019-2023"
+  ) %>%
+  tab_spanner(
+    label = "Mean Values",
+    columns = c(`Low Density`, `High Density`)
+  )
+
+safe_gt_save_png(table1_gt, "table1_summary_stats.png")
+
+cat("\nTable 1 created and saved as PNG.\n")
+```
